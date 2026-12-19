@@ -1,0 +1,10 @@
+{
+  "alice": {
+    "password": "lab-secret-1",
+    "root": "/data/alice"
+  },
+  "bob": {
+    "password": "hunter2",
+    "root": "/data/bob"
+  }
+}

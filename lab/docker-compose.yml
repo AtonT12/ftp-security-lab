@@ -1,0 +1,70 @@
+# Isolated experiment network for the FTP security lab (spec section 8).
+# `internal: true` means these containers cannot reach the host's
+# network or the internet -- every attack here can only hit the
+# other containers defined below.
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile.server
+    container_name: ftp_server
+    networks:
+      labnet:
+        ipv4_address: 172.28.0.10
+    environment:
+      - FTP_POLICY=${FTP_POLICY:-baseline}
+    volumes:
+      - ../results:/app/results
+    command: ["python", "-m", "server.ftp_server", "--policy", "${FTP_POLICY:-baseline}"]
+
+  # Shares the server's network namespace so it can see the server's
+  # traffic without needing a span/mirror port (plain bridge networks
+  # don't let one container sniff another's unicast traffic).
+  tap:
+    image: nicolaka/netshoot:latest
+    container_name: ftp_tap
+    network_mode: "service:server"
+    volumes:
+      - ../results:/app/results
+      - ../attacks:/app/attacks
+    command: ["sleep", "infinity"]
+
+  client:
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile.client
+    container_name: ftp_client
+    networks:
+      labnet:
+        ipv4_address: 172.28.0.20
+    tty: true
+    stdin_open: true
+    command: ["sleep", "infinity"]
+
+  attacker:
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile.attacker
+    container_name: ftp_attacker
+    networks:
+      labnet:
+        ipv4_address: 172.28.0.21
+    volumes:
+      - ../results:/app/results
+    command: ["sleep", "infinity"]
+
+  victim:
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile.victim
+    container_name: ftp_victim
+    networks:
+      labnet:
+        ipv4_address: 172.28.0.30
+
+networks:
+  labnet:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

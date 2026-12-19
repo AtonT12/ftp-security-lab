@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+results/*.pcap
+results/*.jsonl
+results/*.log
+.venv/

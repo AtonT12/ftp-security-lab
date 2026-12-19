@@ -1,0 +1,9 @@
+123456
+password
+qwerty
+letmein
+admin123
+ftp2024
+lab-secret-1
+hunter2
+trustno1

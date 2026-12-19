@@ -1,0 +1,9 @@
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY server/ server/
+COPY lab/users.json lab/users.json
+RUN mkdir -p /data /app/results
+EXPOSE 2121
+CMD ["python", "-m", "server.ftp_server", "--policy", "baseline"]

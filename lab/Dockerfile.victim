@@ -1,0 +1,5 @@
+FROM python:3.11-slim
+WORKDIR /app
+COPY lab/victim_echo_server.py lab/victim_echo_server.py
+EXPOSE 9999
+CMD ["python", "lab/victim_echo_server.py"]
