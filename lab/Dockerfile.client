@@ -1,8 +1,15 @@
-FROM python:3.11-slim
+FROM python:3.11.9-slim-bookworm
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends lftp curl ftp \
+# `ftp` may be unavailable in Debian bookworm; fall back to `tnftp`.
+RUN apt-get update \
+    && (apt-get install -y --no-install-recommends lftp curl ftp \
+        || apt-get install -y --no-install-recommends lftp curl tnftp) \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY client/ client/
+# tests/conftest.py imports server.config; server is stdlib-only.
+COPY server/ server/
+COPY tests/ tests/
+COPY lab/sample/ sample/
 CMD ["sleep", "infinity"]

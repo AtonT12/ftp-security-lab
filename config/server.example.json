@@ -1,0 +1,21 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 2121,
+    "policy": "baseline",
+    "max_command_line": 1024,
+    "max_upload_bytes": 134217728,
+    "idle_timeout_seconds": 300,
+    "data_timeout_seconds": 10.0,
+    "tls": {
+      "certfile": "/certs/server.crt",
+      "keyfile": "/certs/server.key",
+      "require_tls_for_login": false,
+      "require_prot_p": false
+    }
+  },
+  "users": {
+    "alice": {"password": "lab-secret-1", "root": "/data/alice"},
+    "bob": {"password": "hunter2", "root": "/data/bob"}
+  }
+}

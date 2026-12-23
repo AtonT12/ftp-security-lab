@@ -1,32 +1,36 @@
-"""Per-connection FTP session: the RFC 959 command/state machine.
+"""Per-connection session: state machine, framing loop, reply/log helpers.
 
-This is the file worth reading closely before touching anything
-else -- it is where protocol semantics live (spec section 5.1,
-table FR-1..FR-10). Transport concerns live in data_channel.py;
-security decisions are delegated to a SecurityPolicy instance
-(security_policy.py), so this file is IDENTICAL between the baseline
-and v2 servers -- only the policy object passed in changes.
+Command semantics live in command_handler.py; transport/data helpers
+in data_connection.py; sandbox in filesystem.py. Session holds the
+PASV/PORT state (reset on new setup, after transfer, on timeout, on
+session end) and PROT state (persists across transfers, per RFC 4217).
 """
 import asyncio
 import json
-import os
 import time
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional, Tuple
 
 from . import protocol as p
-from . import data_channel as dc
+from . import data_connection as dc
+from . import filesystem as fs
+from .command_parser import CommandLineReader, parse_command
+from .command_handler import CommandHandler
+from .users import User
 
-UNAUTH = "UNAUTH"
-USER_SENT = "USER_SENT"
-AUTH = "AUTH"
+UNAUTHENTICATED = "UNAUTHENTICATED"
+USER_PROVIDED = "USER_PROVIDED"
+AUTHENTICATED = "AUTHENTICATED"
+# Back-compat aliases (older skeleton names).
+UNAUTH = UNAUTHENTICATED
+USER_SENT = USER_PROVIDED
+AUTH = AUTHENTICATED
 
 
 @dataclass
 class SessionState:
-    state: str = UNAUTH
+    state: str = UNAUTHENTICATED
     username: Optional[str] = None
     user: object = None
     cwd: str = "/"
@@ -36,343 +40,271 @@ class SessionState:
     port_target: Optional[Tuple[str, int]] = None
 
 
+def _normalize_users(users):
+    out = {}
+    for name, u in (users or {}).items():
+        if isinstance(u, dict):
+            out[name] = User(username=name, password=u["password"], root=u["root"])
+        else:
+            out[name] = u
+    return out
+
+
 class ClientSession:
-    def __init__(self, reader, writer, users, policy, logger, config):
+    def __init__(self, reader, writer, users, policy, logger, config, ssl_context=None):
         self.reader = reader
         self.writer = writer
-        self.users = users
+        self.users = _normalize_users(users)
         self.policy = policy
         self.logger = logger
         self.config = config
-        self.peer_ip = writer.get_extra_info("peername")[0]
-        self.local_ip = writer.get_extra_info("sockname")[0]
+        self.ssl_context = ssl_context
+        peer = writer.get_extra_info("peername") or ("127.0.0.1", 0)
+        sock = writer.get_extra_info("sockname") or ("127.0.0.1", 0)
+        self.peer_ip = peer[0]
+        self.peer_port = peer[1] if len(peer) > 1 else 0
+        self.local_ip = sock[0]
         self.session_id = uuid.uuid4().hex[:8]
         self.st = SessionState()
+        self.tls_active = False
+        self.prot_p = False
+        self.pbsz = None
+        self.should_close = False
+        self._pending_data = None
+        self._data_is_passive = False
+        self._last_command = None
+        self.handler = CommandHandler(self)
+        self.parser = CommandLineReader(
+            reader,
+            max_line_bytes=getattr(config, "max_command_line", 1024),
+            idle_timeout=getattr(config, "idle_timeout_seconds", 300),
+        )
 
-    # ---- logging / reply helpers --------------------------------------
+    # ---- policy-derived flags (config OR policy, v2/TLS only) ----------
+    @property
+    def require_tls_for_login(self):
+        if not getattr(self.policy, "allows_tls", False):
+            return False
+        if getattr(self.policy, "require_tls_for_login", False):
+            return True
+        tls = getattr(self.config, "tls", None)
+        return bool(getattr(tls, "require_tls_for_login", False))
+
+    @property
+    def require_prot_p(self):
+        if not getattr(self.policy, "allows_tls", False):
+            return False
+        if getattr(self.policy, "require_prot_p", False):
+            return True
+        tls = getattr(self.config, "tls", None)
+        return bool(getattr(tls, "require_prot_p", False))
+
+    # ---- logging / reply -------------------------------------------------
     @staticmethod
     def _redact(line: str) -> str:
-        """Mask the password argument before anything touches disk.
-
-        Matches the command token exactly (not a bare startswith), so
-        this only fires on PASS itself -- never on, say, a LIST
-        argument that happens to start with those letters.
-        """
         stripped = line.strip()
-        cmd = stripped.split(" ", 1)[0] if stripped else ""
+        cmd = stripped.split(" ", 1)[0].split("\t", 1)[0] if stripped else ""
         if cmd.upper() == "PASS":
             return "PASS ***"
         return stripped
 
-    def _log(self, direction: str, line: str, code: int = None):
+    def _log(self, direction, line, code=None, **extra):
+        redacted = self._redact(line)
+        cmd, arg = parse_command(redacted) if direction == "recv" else ("", "")
         rec = {
             "ts": time.time(),
             "session": self.session_id,
+            "session_id": self.session_id,
             "peer": self.peer_ip,
-            "dir": direction,  # "recv" | "send"
-            "line": self._redact(line),
+            "peer_ip": self.peer_ip,
+            "peer_port": self.peer_port,
+            "dir": direction,
+            "command": (cmd or self._last_command) if direction == "recv" else self._last_command,
+            "arg": ("***" if cmd == "PASS" else arg) if direction == "recv" else None,
+            "line": redacted,
             "code": code,
         }
-        self.logger.info(json.dumps(rec))
+        rec.update(extra)
+        try:
+            self.logger.info(json.dumps(rec))
+        except Exception:
+            pass
 
-    async def _send(self, code: int, message: str):
+    async def _send(self, code, message, **extra):
         line = p.reply(code, message)
         self.writer.write(line.encode())
         await self.writer.drain()
-        self._log("send", line, code)
+        self._log("send", line, code, **extra)
 
-    def _resolve_path(self, arg: str):
-        """Resolve a client-supplied path against cwd + user root.
-
-        Returns an absolute, symlink-resolved path (as a str), or
-        None if it would escape the user's root. normpath alone only
-        collapses "..", so a symlink planted inside the root (e.g.
-        pointing at /tmp) would sail through a plain prefix check
-        untouched -- Path.resolve() follows symlinks before the
-        containment check runs, which is what actually closes the
-        jail. We reject escapes rather than silently clamping them,
-        so a real bug surfaces as a clean 550 instead of hiding.
-        """
-        base = os.path.normpath(os.path.join(self.st.user.root, self.st.cwd.lstrip("/")))
-        candidate = os.path.normpath(os.path.join(base, arg))
-        try:
-            root = Path(self.st.user.root).resolve()
-            target = Path(candidate).resolve()
-        except OSError:
-            # e.g. a symlink loop (ELOOP) -- unavailable, not a crash.
+    # ---- filesystem --------------------------------------------------------
+    def _user_root(self):
+        user = self.st.user
+        if user is None:
             return None
-        if target != root and root not in target.parents:
+        return user["root"] if isinstance(user, dict) else user.root
+
+    def _resolve_path(self, arg):
+        root = self._user_root()
+        if root is None:
             return None
-        return str(target)
+        return fs.resolve_path(root, self.st.cwd, arg)
 
-    # ---- main loop -------------------------------------------------------
-    async def run(self):
-        await self._send(p.R_220_WELCOME, "ftp-sec-lab server ready")
-        try:
-            while True:
-                raw = await asyncio.wait_for(
-                    self.reader.readline(), timeout=self.config.idle_timeout_seconds
-                )
-                if not raw:
-                    break
-                if len(raw) > self.config.max_command_line:
-                    await self._send(p.R_500_SYNTAX_ERROR, "command line too long")
-                    continue
-                line = raw.decode(errors="replace").strip("\r\n")
-                if not line:
-                    continue
-                self._log("recv", line)
-                await self._dispatch(line)
-        except asyncio.TimeoutError:
-            await self._send(p.R_421_SERVICE_NOT_AVAILABLE, "idle timeout, closing connection")
-        except ConnectionResetError:
-            pass
-        finally:
-            self._reset_data()
-            self.writer.close()
+    def _virtual_cwd(self, target) -> str:
+        return fs.virtual_cwd(self._user_root(), target)
 
-    async def _dispatch(self, line: str):
-        if " " in line:
-            cmd, arg = line.split(" ", 1)
-        else:
-            cmd, arg = line, ""
-        cmd = cmd.upper()
-        handler = getattr(self, f"cmd_{cmd}", None)
-        if handler is None:
-            await self._send(p.R_502_NOT_IMPLEMENTED, f"{cmd} not implemented")
-            return
-        needs_auth = cmd not in ("USER", "PASS", "QUIT", "SYST", "HELP", "NOOP")
-        if needs_auth and self.st.state != AUTH:
-            await self._send(p.R_530_NOT_LOGGED_IN, "please login with USER and PASS")
-            return
-        await handler(arg)
-
-    # ---- commands: FR-2 auth -------------------------------------------
-    async def cmd_USER(self, arg: str):
-        if not arg:
-            await self._send(p.R_501_SYNTAX_ERROR_PARAMS, "USER requires a username")
-            return
-        self.st.username = arg
-        self.st.state = USER_SENT
-        await self._send(p.R_331_NEED_PASSWORD, f"password required for {arg}")
-
-    async def cmd_PASS(self, arg: str):
-        if self.st.state != USER_SENT:
-            await self._send(p.R_503_BAD_SEQUENCE, "USER required before PASS")
-            return
-        allowed, retry_after = self.policy.check_login_allowed(self.peer_ip, self.st.username)
-        if not allowed:
-            await self._send(
-                p.R_421_SERVICE_NOT_AVAILABLE, f"too many attempts, retry in {retry_after:.0f}s"
-            )
-            return
-        user = self.users.get(self.st.username)
-        success = user is not None and user.password == arg
-        self.policy.record_login_attempt(self.peer_ip, self.st.username, success)
-        if not success:
-            self.st.state = UNAUTH
-            await self._send(p.R_530_NOT_LOGGED_IN, "login incorrect")
-            return
-        self.st.user = user
-        self.st.state = AUTH
-        self.st.cwd = "/"
-        await self._send(p.R_230_LOGGED_IN, f"user {self.st.username} logged in")
-
-    async def cmd_QUIT(self, arg: str):
-        await self._send(p.R_221_GOODBYE, "goodbye")
-        self.writer.close()
-
-    async def cmd_SYST(self, arg: str):
-        await self._send(p.R_215_SYSTEM_TYPE, "UNIX Type: L8")
-
-    async def cmd_NOOP(self, arg: str):
-        await self._send(p.R_200_OK, "noop")
-
-    # ---- commands: FR-4/5 housekeeping ----------------------------------
-    async def cmd_TYPE(self, arg: str):
-        arg = arg.strip().upper()
-        if arg not in ("A", "I"):
-            await self._send(p.R_504_NOT_IMPLEMENTED_FOR_PARAM, f"TYPE {arg} not supported")
-            return
-        self.st.transfer_type = arg
-        await self._send(p.R_200_OK, f"type set to {arg}")
-
-    async def cmd_PWD(self, arg: str):
-        await self._send(p.R_257_PATHNAME_CREATED, f'"{self.st.cwd}" is the current directory')
-
-    async def cmd_CWD(self, arg: str):
-        target = self._resolve_path(arg)
-        if target is None or not os.path.isdir(target):
-            await self._send(p.R_550_FILE_UNAVAILABLE, "no such directory")
-            return
-        rel = os.path.relpath(target, self.st.user.root)
-        self.st.cwd = "/" if rel == "." else "/" + rel
-        await self._send(p.R_250_FILE_ACTION_OK, "directory changed")
-
-    async def cmd_CDUP(self, arg: str):
-        await self.cmd_CWD("..")
-
-    # ---- commands: FR-6/7 data connection setup -------------------------
+    # ---- data connection state ----------------------------------------------
     def _reset_data(self):
-        """Close any outstanding PASV listener and clear data-connection
-        state (bug #4). Must run before setting up a new PASV/PORT,
-        after a transfer finishes, on a PASV-wait timeout, and when
-        the session itself ends -- otherwise an aborted or superseded
-        PASV leaves its listening port open on labnet indefinitely.
-        """
+        """Close outstanding PASV listener/accept task, pending raw data
+        socket (and any background handshake), clear future + PORT target."""
         if self.st.pasv_server is not None:
-            self.st.pasv_server.close()
+            try:
+                self.st.pasv_server.close()
+            except Exception:
+                pass
         if self.st.pasv_future is not None and not self.st.pasv_future.done():
             self.st.pasv_future.cancel()
+        if self._pending_data is not None:
+            self._pending_data.close()
+            self._pending_data = None
         self.st.pasv_server = None
         self.st.pasv_future = None
         self.st.port_target = None
+        self._data_is_passive = False
 
-    async def cmd_PASV(self, arg: str):
-        self._reset_data()  # close a previous PASV listener, if any
-        server, port, fut = await dc.open_passive_listener(self.local_ip)
-        self.st.pasv_server = server
-        self.st.pasv_future = fut
-        await self._send(
-            p.R_227_PASSIVE_MODE,
-            f"entering passive mode {dc.format_pasv_reply(self.local_ip, port)}",
-        )
+    reset_data = _reset_data
 
-    async def cmd_PORT(self, arg: str):
-        try:
-            ip, port = dc.parse_port_args(arg)
-        except ValueError:
-            await self._send(p.R_501_SYNTAX_ERROR_PARAMS, "malformed PORT argument")
-            return
-        ok, reason = self.policy.validate_port_target(self.peer_ip, ip, port)
-        if not ok:
-            await self._send(p.R_501_SYNTAX_ERROR_PARAMS, reason or "PORT target rejected")
-            return
-        self._reset_data()  # close a previous PASV listener, if any
-        self.st.port_target = (ip, port)
-        await self._send(p.R_200_OK, "PORT command successful")
-
-    async def _open_data_connection(self):
-        if self.st.pasv_future is not None:
-            try:
-                return await asyncio.wait_for(self.st.pasv_future, timeout=10)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                # Don't leave the listener behind, and don't leave
-                # pasv_future pointing at an already-cancelled future
-                # for the *next* command to trip over (bug #4).
-                self._reset_data()
-                raise OSError("timed out waiting for PASV data connection")
-        if self.st.port_target is not None:
-            ip, port = self.st.port_target
-            return await dc.open_active_connection(ip, port)
-        raise OSError("no PASV/PORT set up before transfer command")
-
-    def _close_data_connection(self, writer):
-        """Close the data transfer socket, then reset PASV/PORT state
-        so the listener doesn't outlive the transfer that used it."""
+    async def _close_data_connection(self, writer):
         if writer is not None:
-            writer.close()
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2)
+            except Exception:
+                pass
         self._reset_data()
 
-    # ---- commands: FR-8 transfers ---------------------------------------
-    async def cmd_LIST(self, arg: str):
-        target = self._resolve_path(arg or ".")
-        if target is None or not os.path.isdir(target):
-            await self._send(p.R_550_FILE_UNAVAILABLE, "no such directory")
-            return
-        try:
-            _, writer = await self._open_data_connection()
-        except (OSError, asyncio.TimeoutError):
-            await self._send(p.R_425_CANT_OPEN_DATA_CONN, "cannot open data connection")
-            return
-        await self._send(p.R_150_OPENING_DATA, "opening data connection for LIST")
-        try:
-            lines = []
-            for name in sorted(os.listdir(target)):
-                full = os.path.join(target, name)
-                try:
-                    st = os.stat(full)
-                except OSError:
-                    # A dangling symlink or an entry that vanished
-                    # mid-listing -- skip it, don't abort the whole
-                    # LIST and leave the client hanging (bug #3).
-                    continue
-                kind = "d" if os.path.isdir(full) else "-"
-                lines.append(f"{kind}rw-r--r-- 1 ftp ftp {st.st_size:>10} {name}")
-            body = ("\r\n".join(lines) + ("\r\n" if lines else "")).encode()
-            writer.write(body)
-            await writer.drain()
-        except OSError as e:
-            self._close_data_connection(writer)
-            await self._send(p.R_426_CONN_CLOSED_TRANSFER_ABORTED, f"transfer aborted: {e}")
-            return
-        self._close_data_connection(writer)
-        await self._send(p.R_226_TRANSFER_COMPLETE, "directory send ok")
+    def _data_timeout(self):
+        return getattr(self.config, "data_timeout_seconds", 10.0)
 
-    async def cmd_RETR(self, arg: str):
-        target = self._resolve_path(arg)
-        if target is None or not os.path.isfile(target):
-            await self._send(p.R_550_FILE_UNAVAILABLE, "file not found")
-            return
-        try:
-            _, writer = await self._open_data_connection()
-        except (OSError, asyncio.TimeoutError):
-            await self._send(p.R_425_CANT_OPEN_DATA_CONN, "cannot open data connection")
-            return
-        await self._send(p.R_150_OPENING_DATA, "opening data connection for RETR")
-        try:
-            with open(target, "rb") as f:
-                while True:
-                    chunk = f.read(65536)
-                    if not chunk:
-                        break
-                    writer.write(chunk)
-                    await writer.drain()
-        except OSError as e:
-            # e.g. the file vanished or became unreadable mid-transfer
-            self._close_data_connection(writer)
-            await self._send(p.R_426_CONN_CLOSED_TRANSFER_ABORTED, f"transfer aborted: {e}")
-            return
-        self._close_data_connection(writer)
-        await self._send(p.R_226_TRANSFER_COMPLETE, "transfer complete")
+    def _maybe_start_early_tls(self, pending):
+        """PASV accept-time callback: if PROT P is on, start the server-side
+        TLS handshake in the background immediately, so an early ClientHello
+        (curl/lftp/custom clients) is consumed by the TLS transport, not
+        lost. Never blocks the command loop."""
+        if self.prot_p and self.ssl_context is not None \
+                and pending.handshake_task is None:
+            pending.start_tls_handshake(self.ssl_context, self._data_timeout())
 
-    async def cmd_STOR(self, arg: str):
-        target = self._resolve_path(arg)
-        if target is None:
-            await self._send(p.R_550_FILE_UNAVAILABLE, "invalid path")
-            return
-        parent = os.path.dirname(target)
-        if not os.path.isdir(parent):
-            # Checked *before* 150/opening the data connection, so
-            # this is a clean 550 instead of a crash once STOR tries
-            # to open a file in a directory that doesn't exist.
-            await self._send(p.R_550_FILE_UNAVAILABLE, "target directory does not exist")
-            return
-        try:
-            reader, writer = await self._open_data_connection()
-        except (OSError, asyncio.TimeoutError):
-            await self._send(p.R_425_CANT_OPEN_DATA_CONN, "cannot open data connection")
-            return
-        await self._send(p.R_150_OPENING_DATA, "opening data connection for STOR")
-        # Write to a temp file in the same directory and only rename
-        # it over the target on a clean EOF (bug #5). If the transfer
-        # errors out partway, the old file is never touched.
-        tmp_path = f"{target}.part-{uuid.uuid4().hex[:8]}"
-        try:
-            with open(tmp_path, "wb") as f:
-                while True:
-                    chunk = await reader.read(65536)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-        except OSError as e:
-            self._close_data_connection(writer)
+    # Back-compat alias name used by the PASV listener callback.
+    _start_pending_tls = _maybe_start_early_tls
+
+    async def _obtain_pending_connection(self):
+        """Get the connected raw pending data socket (no streams created yet)."""
+        timeout = self._data_timeout()
+        if self.st.pasv_future is not None:
+            fut = self.st.pasv_future
             try:
-                os.remove(tmp_path)
-            except OSError:
+                pending = await asyncio.wait_for(fut, timeout=timeout)
+            except (asyncio.TimeoutError, TimeoutError):
+                self._reset_data()
+                raise OSError("timed out waiting for PASV data connection") from None
+            # Peer already validated by the accept task (v2); re-check
+            # defensively in case a policy object was swapped.
+            try:
+                ok = self.policy.validate_pasv_peer(self.peer_ip, pending.peer_ip)
+            except Exception:
+                ok = True
+            if not ok:
+                pending.close()
+                self._reset_data()
+                raise OSError("PASV data peer rejected") from None
+            self._pending_data = pending
+            self._data_is_passive = True
+            return pending
+        if self.st.port_target is not None:
+            ip, port = self.st.port_target
+            self.st.port_target = None  # one-shot whatever happens next
+            pending = await dc.open_active_raw(ip, port, timeout=timeout)
+            self._pending_data = pending
+            self._data_is_passive = False
+            return pending
+        raise OSError("no PASV/PORT set up before transfer command")
+
+    async def _finalize_pending_connection(self, pending):
+        """Create (reader, writer) streams on the pending raw socket:
+        TLS server-side when PROT P, plain otherwise. Called after 150."""
+        try:
+            reader, writer = await dc.finalize_pending(
+                pending,
+                self.ssl_context if self.prot_p else None,
+                self.prot_p,
+                self._data_timeout())
+        except BaseException:
+            pending.close()
+            if self._pending_data is pending:
+                self._pending_data = None
+            self._reset_data()
+            raise
+        if self._pending_data is pending:
+            self._pending_data = None
+        return reader, writer
+
+    async def _open_data_connection(self):
+        """Back-compat: obtain + finalize in one step (no 150 ordering)."""
+        pending = await self._obtain_pending_connection()
+        self._start_pending_tls(pending)
+        return await self._finalize_pending_connection(pending)
+
+    # ---- main loop ------------------------------------------------------------
+    async def run(self):
+        try:
+            await self._send(p.R_220_WELCOME, "ftp-sec-lab server ready")
+            while not self.should_close:
+                result = await self.parser.read_line()
+                if result.kind == "eof":
+                    break
+                if result.kind == "too_long_close":
+                    self._log("recv", "<line too long, closing>")
+                    break
+                if result.kind == "timeout":
+                    try:
+                        await self._send(p.R_421_SERVICE_NOT_AVAILABLE,
+                                         "idle timeout, closing connection")
+                    except Exception:
+                        pass
+                    break
+                if result.kind == "too_long":
+                    self._log("recv", "<command line too long>")
+                    await self._send(p.R_500_SYNTAX_ERROR, "command line too long")
+                    continue
+                text = result.text or ""
+                if result.kind == "bare_lf":
+                    self._log("recv", text)
+                    await self._send(p.R_500_SYNTAX_ERROR, "expected CRLF line ending")
+                    continue
+                if not text.strip():
+                    self._log("recv", text)
+                    await self._send(p.R_500_SYNTAX_ERROR, "empty command line")
+                    continue
+                cmd, arg = parse_command(text)
+                self._last_command = cmd or self._last_command
+                if not cmd:
+                    self._log("recv", text)
+                    await self._send(p.R_500_SYNTAX_ERROR, "malformed command line")
+                    continue
+                self._log("recv", text)
+                await self.handler.dispatch(cmd, arg)
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        except Exception as exc:  # one client must never kill the server
+            try:
+                self._log("send", f"error: {exc!r}")
+            except Exception:
                 pass
-            await self._send(p.R_426_CONN_CLOSED_TRANSFER_ABORTED, f"transfer aborted: {e}")
-            return
-        os.replace(tmp_path, target)  # atomic on the same filesystem
-        self._close_data_connection(writer)
-        await self._send(p.R_226_TRANSFER_COMPLETE, "transfer complete")
+        finally:
+            self._reset_data()
+            try:
+                self.writer.close()
+            except Exception:
+                pass

@@ -1,7 +1,6 @@
-# Isolated experiment network for the FTP security lab (spec section 8).
-# `internal: true` means these containers cannot reach the host's
-# network or the internet -- every attack here can only hit the
-# other containers defined below.
+# Isolated experiment network for the FTP security lab (spec 4.1/8).
+# internal: true -> no host ports, no internet; fixed IPs make PORT/PASV
+# callbacks deterministic (spec 13.1).
 services:
   server:
     build:
@@ -15,18 +14,22 @@ services:
       - FTP_POLICY=${FTP_POLICY:-baseline}
     volumes:
       - ../results:/app/results
-    command: ["python", "-m", "server.ftp_server", "--policy", "${FTP_POLICY:-baseline}"]
+      - ../config:/app/config:ro
+    command: ["python", "-m", "server.server", "--config", "/app/config/server.example.json", "--policy", "${FTP_POLICY:-baseline}"]
 
-  # Shares the server's network namespace so it can see the server's
-  # traffic without needing a span/mirror port (plain bridge networks
-  # don't let one container sniff another's unicast traffic).
+  # Shares server's network namespace so tcpdump sees server unicast traffic.
   tap:
-    image: nicolaka/netshoot:latest
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile.tap
     container_name: ftp_tap
     network_mode: "service:server"
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
     volumes:
       - ../results:/app/results
-      - ../attacks:/app/attacks
+      - ../attacks:/app/attacks:ro
     command: ["sleep", "infinity"]
 
   client:
@@ -39,6 +42,8 @@ services:
         ipv4_address: 172.28.0.20
     tty: true
     stdin_open: true
+    volumes:
+      - ../results:/app/results
     command: ["sleep", "infinity"]
 
   attacker:
@@ -49,8 +54,13 @@ services:
     networks:
       labnet:
         ipv4_address: 172.28.0.21
+    tty: true
+    stdin_open: true
     volumes:
       - ../results:/app/results
+      # scripts/ is provided by another worker; volume (not COPY) so the
+      # image still builds if it is absent at build time.
+      - ../scripts:/app/scripts:ro
     command: ["sleep", "infinity"]
 
   victim:
@@ -61,6 +71,9 @@ services:
     networks:
       labnet:
         ipv4_address: 172.28.0.30
+    volumes:
+      - ../results:/app/results
+    command: ["python", "/app/victim_echo_server.py", "--ports", "9999,10000", "--allow", "172.28.0.10", "--log", "/app/results/victim.jsonl"]
 
 networks:
   labnet:

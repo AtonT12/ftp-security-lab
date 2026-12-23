@@ -1,0 +1,5 @@
+FROM python:3.11.9-slim-bookworm
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends tcpdump procps \
+    && rm -rf /var/lib/apt/lists/*
+CMD ["sleep", "infinity"]

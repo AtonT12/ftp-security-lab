@@ -1,5 +1,5 @@
-FROM python:3.11-slim
+FROM python:3.11.9-slim-bookworm
 WORKDIR /app
-COPY lab/victim_echo_server.py lab/victim_echo_server.py
-EXPOSE 9999
-CMD ["python", "lab/victim_echo_server.py"]
+COPY lab/victim_echo_server.py /app/victim_echo_server.py
+EXPOSE 9999 10000
+CMD ["python", "/app/victim_echo_server.py", "--ports", "9999,10000", "--allow", "172.28.0.10", "--log", "/app/results/victim.jsonl"]

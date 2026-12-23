@@ -1,25 +1,71 @@
-# Threat model (quick reference)
+# Threat Model（FTP 协议安全研究 MVP）
 
-Full version with rationale lives in the project spec doc (see
-`README.md` for the link). This file is the condensed table kept
-alongside the code for quick reference while implementing.
+本文件为 `ftp_spec.md` 第 3 节的可审阅版本：明确资产、攻击者能力、实验映射、信任假设、排除项，以及本项目中始终严格区分的三类安全属性。完整研究背景见 `ftp_spec.md`。
 
-**Protected assets**: login credentials, confidentiality/integrity of
-transferred files, server availability, the server's trustworthiness
-as a relay (it should not be usable to attack third parties).
+## 1. 研究问题（RQ）
 
-| Attacker | Capability | Experiment |
-|---|---|---|
-| A1 passive eavesdropper | observe traffic between client and server | E1 |
-| A2 active MITM | observe, intercept, modify, inject traffic | E4 |
-| A3 unauthenticated network attacker | open arbitrary connections to the server and attempt login | E2, E5 |
-| A4 authenticated malicious client | holds valid credentials, abuses protocol commands | E3 |
+- **RQ1**：RFC 959 规范本身（而非实现编码 bug）存在哪些可被利用的设计级安全缺陷？设计根源是什么？
+- **RQ2**：哪些缺陷可以在保持协议语义与客户端兼容性的前提下修复，哪些必须改变协议结构（例如单通道/加密的数据模型）？
+- **RQ3**：安全改进带来的代价（登录延迟、吞吐、客户端兼容性）有多大？与标准 FTPS（RFC 4217）相比差距在哪里？
 
-**Trust assumptions**: server host itself is trusted and out of
-scope; attacker cannot physically access the host or read server
-memory; TLS/HMAC primitives are assumed sound where used in v2.
+## 2. 保护资产（Assets）
 
-**Out of scope**: implementation-level memory-safety bugs (buffer
-overflow, path traversal via a coding mistake) -- the baseline is
-written to avoid these so that findings are attributable to the
-*protocol's* design, not to this implementation.
+1. **登录凭据**：`USER` / `PASS` 认证信息。
+2. **传输数据**：上传/下载文件的机密性与完整性（目录结构亦属于元数据泄露面）。
+3. **服务端边界与可用性**：授权根目录访问范围、服务持续可用性，以及服务器不被滥用为面向第三方的网络中介/跳板（FTP bounce）。
+
+## 3. 攻击者模型与实验映射
+
+| 角色 | 能力假设 | 实验 | 目标资产 |
+| --- | --- | --- | --- |
+| **A1 被动窃听者** | 能观察 Client 与 Server 间全部流量，不能修改 | E1 | 凭据、文件内容、目录结构 |
+| **A2 主动中间人** | 能观察、拦截、篡改、注入流量，抢占未认证连接 | E4（选做，设计阶段） | 数据连接内容/完整性 |
+| **A3 网络内未认证攻击者** | 能向 Server 发起任意并发 TCP 连接、尝试登录或发送畸形报文 | E2、E5（选做，鲁棒性测试部分覆盖） | 凭据、服务可用性 |
+| **A4 已认证恶意客户端** | 持有合法测试账号，可滥用协议合法命令（`PORT` 等） | E3 | 服务端边界、第三方目标 |
+
+所有攻击脚本在运行前必须调用 `attacks/lab_guard.py::assert_in_lab()`，目标 IP 必须位于硬编码白名单 `172.28.0.0/24`（另允许 `127.0.0.0/8` 仅供本机自测），否则打印 `REFUSING` 并以非零退出。
+
+## 4. 信任假设与排除范围
+
+**信任假设**
+
+- Server 宿主机本身可信；攻击者不能物理接触、读取服务端内存或实施供应链攻击。
+- 标准密码学原语（TLS、HMAC 等）本身安全；v2 中信任 OpenSSL/Python `ssl` 实现。
+- baseline（v1）阶段不假设底层网络存在任何加密或完整性保护；v2 仅在显式启用 TLS 的通道上提供保护。
+
+**范围外**
+
+- 真实 FTP 软件/第三方服务/公网目标；本项目只面向隔离 Docker 实验网。
+- 实现层编码漏洞（路径穿越、缓冲区溢出、命令注入等）；baseline 已按“Spec-Faithful, Not Bug-Faithful”原则正确实现根目录沙箱、输入长度上限与异常处理，避免把实现 bug 误归因于协议。
+- 形式化验证、自研密码学、生产级性能优化、完整 RFC 959/4217 命令集（如 `EPSV`、`EPRT`、`MLSD`、`REST`、`CCC`、`REIN`）。
+
+## 5. 三类安全属性分离
+
+本项目所有结论必须区分：
+
+1. **协议规范固有局限**（研究主体）：
+   - 明文控制/数据通道（无加密、无完整性保护）→ E1。
+   - 无失败速率限制/锁定机制（RFC 2577 仅为建议）→ E2。
+   - `PORT` 接受任意第三方 IP/端口，服务器主动连接且不校验对端身份 → E3（FTP bounce / 端口扫描 Oracle）。
+   - 数据连接与已认证控制会话之间无绑定凭证 → E4 设计讨论。
+2. **应用实现引入的工程缺陷**（必须避免/防御）：
+   - 路径穿越/symlink 逃逸、未认证命令绕过、超长行/半包/截断导致的崩溃或资源泄漏、破坏性上传、PASV 监听泄漏、PORT 八位组越界等。baseline 已以测试覆盖并修复，不作为协议缺陷发布。
+3. **附加机制带来的安全增强**（v2 实验变量）：
+   - I1 `PORT`/PASV 对端地址限制与特权端口禁止。
+   - I2 `(源 IP, 账号)` 维度失败计数、指数退避与临时锁定（421）。
+   - I3a 控制通道显式 TLS（`AUTH TLS`、`PBSZ 0`、`PROT P/C`，可选强制加密登录）。
+   - I3b 数据通道 TLS（`PROT P`）。
+
+## 6. 实验成功判据（摘要）
+
+- **E1**：仅凭 pcap 即可 100% 还原登录口令与原始文件（SHA-256 一致）；v2 下同样的 pcap 无法还原明文凭据与文件。
+- **E2**：baseline 在无防护下于预期时间/次数内命中弱口令并给出速率基线；v2 大量返回 421 临时锁定且无法在限额内命中。
+- **E3**：baseline 中 victim 观察到来自 **Server**（172.28.0.10）而非 attacker（172.28.0.21）的连接，且开放/关闭端口应答码不同构成扫描 Oracle；v2 下 `PORT` 被 501 拒绝、victim 无来自 server 的连接。
+- **E4/E5（选做）**：E4 仅保留设计分析；E5 的畸形输入类别已纳入 `tests/test_protocol_errors.py` 自动化回归。
+
+## 7. 伦理与实验边界
+
+- 全部组件运行于 `internal: true` 的 Docker bridge 网络 `172.28.0.0/24`，不映射宿主机端口、无外网出口。
+- 仅使用虚构测试账号（如 `alice`/`lab-secret-1`）与非敏感样例文件 `lab/sample/greeting.txt`。
+- 爆破脚本硬编码 `--max-attempts 500`、`--max-seconds 30` 等上限；字典仅 200 条合成弱口令；`lab_guard` 拒绝任何白名单外目标。
+- 结果可通过 `Makefile` 一键复现（`make exp-all`）；随机样例与确定性文件生成（`random.Random(42)`）保证可重复。

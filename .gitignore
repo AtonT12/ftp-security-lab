@@ -4,4 +4,8 @@ __pycache__/
 results/*.pcap
 results/*.jsonl
 results/*.log
+results/*.json
+results/*.bin
+results/interop_*.txt
 .venv/
+.serena/

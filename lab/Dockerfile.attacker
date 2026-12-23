@@ -1,8 +1,14 @@
-FROM python:3.11-slim
+FROM python:3.11.9-slim-bookworm
 WORKDIR /app
+# Preseed debconf so tshark/wireshark-common does not prompt for setuid.
+RUN echo "wireshark-common wireshark-common/install-setuid select true" | debconf-set-selections \
+    && DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tshark tcpdump \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY attacks/ attacks/
 COPY client/ client/
+COPY lab/sample/ sample/
 RUN mkdir -p /app/results
 CMD ["sleep", "infinity"]

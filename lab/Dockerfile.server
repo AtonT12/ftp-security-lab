@@ -1,9 +1,17 @@
-FROM python:3.11-slim
+FROM python:3.11.9-slim-bookworm
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends openssl \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY server/ server/
-COPY lab/users.json lab/users.json
-RUN mkdir -p /data /app/results
+COPY config/server.example.json config/server.example.json
+RUN mkdir -p /certs /data/alice /data/bob /app/results \
+    && openssl req -x509 -newkey rsa:2048 \
+        -keyout /certs/server.key -out /certs/server.crt \
+        -days 365 -nodes -subj "/CN=ftp_server" \
+        -addext "subjectAltName=IP:172.28.0.10,DNS:ftp_server"
+COPY lab/sample/greeting.txt /data/alice/greeting.txt
+COPY lab/sample/greeting.txt /data/bob/greeting.txt
 EXPOSE 2121
-CMD ["python", "-m", "server.ftp_server", "--policy", "baseline"]
+CMD ["python", "-m", "server.server", "--config", "/app/config/server.example.json", "--policy", "baseline"]
