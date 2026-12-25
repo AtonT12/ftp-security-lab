@@ -96,7 +96,7 @@
 
 **工程发现记录**：集成联调中复现并修复了两个真实兼容性问题，均与协议时序/健壮性相关：
 1. **提前 ClientHello 丢失**：最初通过 `asyncio.start_server`/`open_connection` 建立数据流，curl/lftp/自写客户端在发送 `RETR/STOR` 前就开始 TLS 握手，ClientHello 被 `StreamReader` 预读，导致后续 `start_tls()` 永远握手超时并返回 426。改为 raw socket 保存已连接 socket，`150` 之后通过 `loop.connect_accepted_socket(..., ssl=...)` 或后台握手任务升级，同时兼容 ftplib 的“先读 150 再握手”时序。
-2. **lftp 小文件 PUT 丢数据/426**：lftp 在 PROT P 上传小文件时关闭数据连接不发 TLS `close_notify`，asyncio 以 `ConnectionResetError`/`BrokenPipeError` 形式在 `read()` 抛出，且已解密的尾块仍停留在 `StreamReader._buffer`。服务端识别 PROT P 下此类 abrupt TLS EOF 为流结束，并先排空缓冲区再 `os.replace` 提交；明文 RST 仍走 426 中断并保留旧文件，超时/超限语义不变。
+2. **lftp 小文件 PUT 丢数据/426**：lftp 在 PROT P 上传小文件时关闭数据连接不发 TLS `close_notify`（发送 FIN 后立即关闭 socket）；TLS 1.3 的 post-handshake NewSessionTicket 会在 FIN 之后到达并触发客户端 RST，导致 asyncio 以 `ConnectionResetError`/`BrokenPipeError` 形式抛出。服务端在 `build_ssl_context()` 设置 `ctx.num_tickets = 0` 消除该竞态，并把 `ssl.SSLEOFError` / `SSLError('unexpected eof')`（干净的 FIN-without-close_notify）识别为 PROT P 数据流结束：先抽取 `StreamReader` 中已解密的缓冲字节再 `os.replace` 提交。TCP RST/abort 仍视为异常中断，返回 426 并保留旧文件；明文 RST、超时、超限语义不变（`tests/test_file_transfer.py::test_v2_prot_p_rst_abort_does_not_corrupt` 覆盖）。
 
 ## 7. 与标准 FTPS（RFC 4217）的差异与结构性讨论
 

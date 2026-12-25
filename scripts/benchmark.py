@@ -10,6 +10,10 @@ Usage (Makefile `bench`):
         --sizes 1024,1048576,104857600 \
         --out /app/results/perf_baseline.json --label baseline \
         [--tls --prot-p --insecure] [--timeout 60] [--login-repeats 5]
+
+--host must be a literal IP address inside the lab network
+(172.28.0.0/24, or 127.0.0.0/8 for local self-tests); hostnames and
+non-lab addresses are refused by attacks.lab_guard.assert_in_lab.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from attacks.lab_guard import assert_in_lab  # noqa: E402
 from client.commands import FTPClient  # noqa: E402
 from client.connection import FTPError  # noqa: E402
 
@@ -132,6 +137,7 @@ def main(argv=None) -> int:
     ap.add_argument("--timeout", type=float, default=60.0)
     ap.add_argument("--login-repeats", type=int, default=5)
     args = ap.parse_args(argv)
+    assert_in_lab(args.host)
 
     if args.login_repeats < 1:
         print("ERROR: --login-repeats must be >= 1", file=sys.stderr)

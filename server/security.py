@@ -115,6 +115,7 @@ def build_ssl_context(tls_config):
         return None
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+    ctx.num_tickets = 0  # lftp closes small PROT P uploads without close_notify; tickets race its FIN into an RST
     return ctx
 
 

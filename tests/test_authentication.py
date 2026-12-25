@@ -389,6 +389,30 @@ async def test_v2_auth_when_tls_already_active_is_234(users, tls_cert_paths):
             await raw.close()
 
 
+async def test_v2_auth_tls_pipelined_plaintext_is_rejected(users, tls_cert_paths):
+    cert, key = tls_cert_paths
+    cfg = make_config(policy="v2", tls=make_tls_config(
+        cert, key, require_tls_for_login=True))
+    pol = V2Policy(require_tls_for_login=True, tls_available=True)
+    async with RunningServer(users, config=cfg, policy=pol) as srv:
+        raw = await RawFTP.connect(srv.port)
+        try:
+            # One socket write: AUTH TLS + pipelined plaintext credentials.
+            await raw.send_raw(
+                f"AUTH TLS\r\nUSER alice\r\nPASS {ALICE_PASSWORD}\r\n".encode())
+            lines = []
+            while True:
+                line = await raw.read_line(timeout=2)
+                if not line:
+                    break  # server closed the connection
+                lines.append(line)
+            codes = [code_of(ln) for ln in lines]
+            assert 331 not in codes and 230 not in codes, lines
+            assert 500 in codes or codes == [234], lines
+        finally:
+            await raw.close()
+
+
 # --------------------------------------------------------------------------
 # PBSZ / PROT (baseline vs v2, plaintext vs TLS)
 # --------------------------------------------------------------------------

@@ -4,12 +4,15 @@ Every attack script in attacks/ imports this and calls
 assert_in_lab(target_ip) before sending a single packet. Keep
 LAB_NETWORKS in sync with lab/docker-compose.yml's subnet; loopback
 is allowed for safe self-tests on the developer machine.
+
+Only IP literals are accepted: hostnames are refused outright, because
+resolving a name here and letting the later connect() resolve it again
+is a DNS TOCTOU/rebinding hole that could bypass the whitelist.
 """
 
 from __future__ import annotations
 
 import ipaddress
-import socket
 import sys
 
 LAB_NETWORKS = [
@@ -19,13 +22,11 @@ LAB_NETWORKS = [
 
 
 def is_in_lab(ip: str) -> bool:
+    # IP literals only; hostnames return False (no DNS resolution here).
     try:
         addr = ipaddress.ip_address(ip)
-    except ValueError:
-        try:
-            addr = ipaddress.ip_address(socket.gethostbyname(ip))
-        except Exception:
-            return False
+    except (ValueError, TypeError):
+        return False
     return any(addr in net for net in LAB_NETWORKS)
 
 

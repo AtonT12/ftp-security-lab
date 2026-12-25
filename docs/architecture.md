@@ -98,7 +98,7 @@ lab/                   compose / Dockerfile.* / victim_echo_server.py / sample/g
 | `NOOP` / `HELP` | 兼容性辅助 | 200 / 214 |
 | `EPSV` / `FEAT` / 未知命令 | 规范要求返回标准错误、不崩溃、不破坏状态（现代客户端收到 502 会回退 PASV） | 502 |
 
-**健壮性（NFR-4）**：`CommandLineReader` 要求严格 `\r\n`；超过 `max_command_line`（1024 字节含 CRLF）的行被有界丢弃到行尾并回 `500`，>1MB 无换行则关闭该会话；TCP 半包/粘包由缓冲跨 `read()` 处理；空行/裸 LF 回 500 且会话继续；控制空闲超时回 `421` 并关闭。`STOR` 在超时、明文 RST、写盘失败、超限时返回 `426/552` 且不破坏旧文件、不遗留 `.part-*` 临时文件。客户端在 `PROT P` 下无 `close_notify` 的 TLS EOF（如 lftp 小文件上传）被识别为数据流结束：先抽取 `StreamReader` 中已解密的缓冲字节再提交，避免丢数据/误报 426；明文 RST 语义保持 426 中断。
+**健壮性（NFR-4）**：`CommandLineReader` 要求严格 `\r\n`；超过 `max_command_line`（1024 字节含 CRLF）的行被有界丢弃到行尾并回 `500`，>1MB 无换行则关闭该会话；TCP 半包/粘包由缓冲跨 `read()` 处理；空行/裸 LF 回 500 且会话继续；控制空闲超时回 `421` 并关闭。`STOR` 在超时、RST、写盘失败、超限时返回 `426/552` 且不破坏旧文件、不遗留 `.part-*` 临时文件。客户端在 `PROT P` 下仅发 FIN 不带 `close_notify` 时（如 lftp 小文件上传），服务端通过 `ctx.num_tickets = 0` 避免 TLS 1.3 post-handshake ticket 与 FIN 竞态成 RST，并把 `SSLEOFError`/`unexpected eof` 视为流结束，先抽取 `StreamReader` 已解密缓冲字节再原子提交；TCP RST（含 TLS RST）、明文 RST 仍走 426 中断并保留旧文件。`AUTH TLS` 升级前若 parser/StreamReader 已有流水线明文输入，服务端 fail-closed 拒绝并关闭会话。
 
 ## 5. 双通道通信与数据通道 TLS（I3a/I3b，RFC 4217 风格）
 

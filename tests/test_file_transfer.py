@@ -4,6 +4,8 @@ import hashlib
 import io
 import os
 import random
+import socket
+import struct
 
 import pytest
 
@@ -12,8 +14,8 @@ from client.connection import FTPError
 from server.security import SecurityPolicy, V2Policy
 from conftest import (
     ALICE_PASSWORD, RawFTP, RunningServer, abrupt_rst, active_download,
-    active_upload, make_config, make_tls_config, part_files,
-    passive_download, passive_upload, parse_pasv_reply,
+    active_upload, make_client_ssl_context, make_config, make_tls_config,
+    part_files, passive_download, passive_upload, parse_pasv_reply,
 )
 
 
@@ -319,6 +321,44 @@ async def test_v2_prot_p_upload_limit(users, alice_root, tls_cert_paths):
         assert code == 552
         assert (alice_root / "keep.txt").read_bytes() == b"original over tls\n"
         assert part_files(alice_root) == []
+
+
+async def test_v2_prot_p_rst_abort_does_not_corrupt(users, alice_root, tls_cert_paths):
+    cert, key = tls_cert_paths
+    keep = alice_root / "keep-tls.txt"
+    keep.write_bytes(b"important existing tls content\n")
+    cfg = make_config(policy="v2", tls=make_tls_config(cert, key))
+    async with RunningServer(users, config=cfg, policy=V2Policy(tls_available=True)) as srv:
+        raw = await RawFTP.connect(srv.port)
+        try:
+            assert await raw.cmd_code("AUTH TLS") == 234
+            await raw.wrap_tls()
+            await raw.login_ok()
+            assert await raw.cmd_code("PBSZ 0") == 200
+            assert await raw.cmd_code("PROT P") == 200
+            _dr, dw, _h, _p = await raw.pasv_connect()
+            await dw.start_tls(
+                make_client_ssl_context(), server_hostname="127.0.0.1",
+                ssl_handshake_timeout=5)
+            code, _ = await raw.command("STOR keep-tls.txt")
+            assert code == 150
+            dw.write(b"partial tls garbage that must never land")
+            await dw.drain()
+            await asyncio.sleep(0.05)
+            # Raw-socket RST (SO_LINGER 0): writer.close() on a TLS
+            # transport would first send close_notify -- a clean EOF.
+            # abort() closes immediately without close_notify.
+            sock = dw.get_extra_info("socket")
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack("ii", 1, 0))
+            dw.transport.abort()
+            final = await raw.read_line()
+            assert final.startswith(b"426"), f"PROT P RST abort should be 426, got {final!r}"
+            assert keep.read_bytes() == b"important existing tls content\n"
+            assert part_files(alice_root) == []
+            assert await raw.cmd_code("PWD") == 257
+        finally:
+            await raw.close()
 
 
 # --------------------------------------------------------------------------

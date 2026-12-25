@@ -44,6 +44,9 @@ class CommandLineReader:
         self._discarding = False
         self._discard_count = 0
 
+    def has_buffered_data(self) -> bool:
+        return bool(self._buf)
+
     async def _read_chunk(self):
         if self.idle_timeout is None:
             return await self.reader.read(4096)

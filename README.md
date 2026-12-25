@@ -41,7 +41,7 @@ make lab-down             # 停止并清理容器
   - `server.tls.require_tls_for_login`：true 时 v2 明文 `USER/PASS` 返回 534（默认 false，使 E2 在 v2 下可独立演示 I2）。
   - `server.tls.require_prot_p`：true 时未 `PROT P` 的传输被拒（默认 false，使 E3 可独立演示 I1）。
 - **隔离**：`lab/docker-compose.yml` 的 `labnet` 为 `internal: true`，子网 `172.28.0.0/24`，无外网/宿主机端口；固定 IP：server `.10`、client `.20`、attacker `.21`、victim `.30`；`tap` 共享 server 网络命名空间抓包。
-- **护栏**：所有攻击脚本调用 `attacks/lab_guard.py::assert_in_lab()`，只允许 `172.28.0.0/24`（及 `127.0.0.0/8` 本机自测），否则直接退出。爆破/扫描脚本硬编码尝试次数/时间上限。
+- **护栏**：攻击脚本与 `scripts/benchmark.py` 调用 `attacks/lab_guard.py::assert_in_lab()`，只允许 IP 字面量且位于 `172.28.0.0/24`（及 `127.0.0.0/8` 本机自测），主机名与其他 IP 一律拒绝；爆破/扫描脚本的 Makefile 调用带尝试次数/时间上限。
 - **审计日志**：server 输出 JSON Lines 至 `results/server.jsonl`（同时 stdout），记录时间戳、会话 ID、源 IP/端口、命令、应答码、认证结果与文件操作；`PASS` 参数始终脱敏为 `PASS ***`。
 
 ## 自写客户端
@@ -106,7 +106,7 @@ Makefile / requirements.txt / pytest.ini / ftp_spec.md
 
 - 自动汇总见 **`results/report.md`**，分析见 **`docs/security_analysis.md`**。核心数字：baseline 下 E1 可完整还原凭据与 29 B 文件 SHA-256；E2 以 120 次尝试/0.038 s 命中弱口令；E3 通过 server 来源连接与 `150/226` vs `425` 构成端口 Oracle。v2 下：E1 无法还原凭据/文件；E2 199/200 次被 421 阻断且未命中；E3 PORT 被 501 拒绝且 victim 无连接。
 - **性能代价**：v2 登录均值 0.45→2.36 ms（+424.76%）；100 MB 上传/下载 1628/2066→979/1456 MiB/s（约 -40%/-30%）；1 KB 小文件受每数据连接 TLS 握手固定开销影响（~1 ms→~46 ms）；所有尺寸 SHA-256 完整一致。
-- **互操作矩阵**（`make test-interop`）：baseline 6 passed / 5 skipped（v2 专属用例跳过）；v2 8 passed / 2 skipped / 1 xfailed。`ftplib` 与 `lftp` 在 PASSIVE 与 PORT 主动模式下均通过登录/列目录/上传/下载哈希校验；`curl` PASSIVE 通过；**`curl` 主动模式 FTPS 为已知客户端限制**：接受服务端数据连接后不发送 TLS ClientHello（TCP 0 字节应用负载），服务端按 RFC 4217 作为 TLS server 等待并 10 s 后返回 426；baseline 的 curl 主动模式正常，v2 主动用例标记为条件 xfail。`lftp` 小文件无 `close_notify` 的 PROT P 上传由服务端 abrupt-TLS-EOF 兼容逻辑处理（排空已解密缓冲后原子提交），明文 RST/超时/超限仍严格 426/552。
+- **互操作矩阵**（`make test-interop`）：baseline 6 passed / 5 skipped（v2 专属用例跳过）；v2 8 passed / 2 skipped / 1 xfailed。`ftplib` 与 `lftp` 在 PASSIVE 与 PORT 主动模式下均通过登录/列目录/上传/下载哈希校验；`curl` PASSIVE 通过；**`curl` 主动模式 FTPS 为已知客户端限制**：接受服务端数据连接后不发送 TLS ClientHello（TCP 0 字节应用负载），服务端按 RFC 4217 作为 TLS server 等待并 10 s 后返回 426；baseline 的 curl 主动模式正常，v2 主动用例标记为条件 xfail。`lftp` 小文件无 `close_notify` 的 PROT P 上传由服务端兼容逻辑处理（禁用 TLS 1.3 post-handshake tickets 消除 FIN→RST 竞态，仅将干净 FIN-without-close_notify 视为 EOF 并排空已解密缓冲后原子提交）；明文/TLS RST、超时、超限仍严格 426/552。
 - **未实现/设计保留**：选做 E4（PASV 数据连接劫持脚本）与独立 E5 fuzz 工具为设计/测试覆盖层面（`test_protocol_errors.py` 已覆盖畸形输入类别）；I4/I5 仅设计讨论。`DELE`/`SIZE`/`MDTM`/`EPSV`/`EPRT`/`FEAT` 等非 MVP 命令返回 502；`FEAT` 不广告 TLS（FR-10 要求返回 502 以验证客户端回退 PASV）。
 - **证书与凭据**：全部为虚构实验室数据/自签证书；生产化应开启 `require_tls_for_login`/`require_prot_p`、启用证书校验与真实 PKI，并补充多维度限流/日志集中化。
 

@@ -99,6 +99,15 @@ class ClientSession:
         tls = getattr(self.config, "tls", None)
         return bool(getattr(tls, "require_prot_p", False))
 
+    def _has_buffered_input(self) -> bool:
+        """True if plaintext already read past the current command line
+        (parser buffer or StreamReader buffer) sits ahead of a TLS upgrade."""
+        if self.parser.has_buffered_data():
+            return True
+        if getattr(self.reader, "_buffer", b""):
+            return True
+        return False
+
     # ---- logging / reply -------------------------------------------------
     @staticmethod
     def _redact(line: str) -> str:

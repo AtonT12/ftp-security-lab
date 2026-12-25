@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import ssl
+import tempfile
 import threading
 
 from client.connection import FTPConnection, FTPError, FTPReply
@@ -180,6 +181,20 @@ class FTPClient:
             raise FTPError(f"transfer failed: {final.raw}", reply=final)
         return final
 
+    def _drain_after_failure(self):
+        """Best-effort: consume the pending final reply after a failed
+        transfer so the next command does not read a stale 226/426.
+        If that reply never arrives, the control connection is no
+        longer trustworthy, so close it (caller re-raises the original
+        transfer exception)."""
+        try:
+            self.conn.read_reply(timeout=min(float(self.timeout or 5.0), 5.0))
+        except Exception:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+
     def _download(self, cmd_line: str, sink) -> int:
         channel, data_sock, _first = self._open_transfer(cmd_line)
         total = 0
@@ -195,8 +210,14 @@ class FTPClient:
                     break
                 sink(chunk)
                 total += len(chunk)
-        finally:
-            channel.close()
+        except BaseException:
+            try:
+                channel.close()
+            except Exception:
+                pass
+            self._drain_after_failure()
+            raise
+        channel.close()
         self._finish_transfer()
         return total
 
@@ -233,8 +254,14 @@ class FTPClient:
                     data_sock.shutdown(socket.SHUT_WR)
                 except Exception:
                     pass
-        finally:
-            channel.close()
+        except BaseException:
+            try:
+                channel.close()
+            except Exception:
+                pass
+            self._drain_after_failure()
+            raise
+        channel.close()
         self._finish_transfer()
         return total
 
@@ -279,8 +306,29 @@ class FTPClient:
                 raise TypeError("fileobj_or_path must be a path, a binary file object, or None")
 
         if dest is not None and not hasattr(dest, "write"):
-            with open(os.fspath(dest), "wb") as f:
-                return self._download(f"RETR {remote}", f.write)
+            # Download to a temp file in the destination directory and
+            # atomically replace the target only after the transfer
+            # (incl. the final reply check) succeeds, so a refused or
+            # failed RETR never truncates an existing local file.
+            dest_path = os.fspath(dest)
+            dest_dir = os.path.dirname(os.path.abspath(dest_path))
+            fd, tmp_path = tempfile.mkstemp(prefix=".ftp-get-", dir=dest_dir)
+            try:
+                try:
+                    tmp_file = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with tmp_file as f:
+                    total = self._download(f"RETR {remote}", f.write)
+                os.replace(tmp_path, dest_path)
+                return total
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
         return self._download(f"RETR {remote}", _sink)
 
     def storbinary(self, local_fileobj_or_path, remote: str) -> int:

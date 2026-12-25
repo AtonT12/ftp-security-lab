@@ -180,7 +180,16 @@ class CommandHandler:
         if s.st.state == AUTHENTICATED:
             await s._send(p.R_503_BAD_SEQUENCE, "AUTH TLS must precede login")
             return
+        # Fail closed on pipelined plaintext: anything already buffered
+        # would otherwise be parsed as commands after the TLS upgrade.
+        if s._has_buffered_input():
+            await s._send(p.R_500_SYNTAX_ERROR, "unexpected data before TLS handshake")
+            s.should_close = True
+            return
         await s._send(p.R_234_SECURITY_MECHANISM_OK, "proceed with TLS negotiation")
+        if s._has_buffered_input():
+            s.should_close = True
+            return
         try:
             await s.writer.start_tls(
                 s.ssl_context, ssl_handshake_timeout=self._data_timeout())
@@ -374,22 +383,15 @@ class CommandHandler:
         await s._send(p.R_226_TRANSFER_COMPLETE, "transfer complete", file=arg.strip())
 
     def _is_tls_abrupt_eof(self, exc) -> bool:
-        """True if exc is a TLS peer closing the data stream without
-        close_notify (lftp does this for small PROT P uploads).
-
-        asyncio's SSL transport surfaces that variously as
-        ssl.SSLEOFError / SSLError 'unexpected EOF' / ConnectionResetError
-        depending on Python version, whereas every complete TLS record
-        received so far was already authenticated. FTP has no length
-        framing, so this FIN/reset at stream end is the EOF signal:
-        commit the upload. Gated on PROT P so plaintext RST aborts
-        (426, target preserved) exactly as before.
+        """True only for a clean TLS EOF without close_notify (FIN seen as
+        ssl.SSLEOFError / SSLError 'unexpected eof'), as lftp sends for
+        small PROT P uploads. Reset/abort errors are NOT clean EOF:
+        accepting them would commit a truncated upload after a peer RST.
+        Gated on PROT P so plaintext behaviour is unchanged (426).
         """
         if not self.s.prot_p:
             return False
         if isinstance(exc, ssl.SSLEOFError):
-            return True
-        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
             return True
         if isinstance(exc, ssl.SSLError) and "unexpected eof" in str(exc).lower():
             return True
