@@ -6,6 +6,7 @@ and returns (ServerConfig, dict[str, User]).
 """
 import json
 from dataclasses import dataclass, field
+from .users import User
 
 @dataclass
 class TlsConfig:
@@ -52,3 +53,7 @@ def load_config(path):
     if cfg.policy not in ("baseline", "v2"):
         raise ValueError(f"unknown policy: {cfg.policy!r} (expected baseline|v2)")
     
+    users = {}
+    for name, info in (raw.get("users", {}) or {}).items():
+        users[name] = User(name, str(info["password"]), str(info["root"]))
+    return cfg, users
