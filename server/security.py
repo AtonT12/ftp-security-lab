@@ -28,3 +28,7 @@ class SecurityPolicy:
 
     def record_login_attempt(self, peer_ip, username, success):
         pass
+
+
+def build_policy(config):
+    return SecurityPolicy()

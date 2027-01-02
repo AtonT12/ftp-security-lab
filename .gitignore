@@ -10,3 +10,5 @@ results/*.json
 
 scratch/*.DS_Store
 .DS_Store
+
+.workbuddy/
